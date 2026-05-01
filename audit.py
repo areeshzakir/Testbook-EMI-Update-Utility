@@ -56,9 +56,35 @@ def iter_entries() -> list[dict]:
     return out
 
 
-def last_for_emi_id(emi_id: str) -> dict | None:
-    """Most recent audit entry for emi_id, or None."""
+def _entry_succeeded(entry: dict) -> bool:
+    """True if the entry recorded an actually-applied mutation.
+
+    Successful = HTTP 200 AND response body parses to JSON with `success: true`.
+    Failed attempts (non-200, or 200 + success:false) are stored for diagnostic
+    value but must not be undo targets — they didn't change LMS state, so
+    re-firing their `before` would skip past the last good plan.
+    """
+    if entry.get("http_status") != 200:
+        return False
+    body = entry.get("response_body")
+    if not isinstance(body, str):
+        return False
+    try:
+        return json.loads(body).get("success") is True
+    except (json.JSONDecodeError, AttributeError):
+        return False
+
+
+def last_for_emi_id(emi_id: str, *, only_successful: bool = False) -> dict | None:
+    """Most recent audit entry for emi_id, or None.
+
+    `only_successful=True` skips entries whose API call returned non-200 or
+    `{success: false}`. Use this for undo target selection so failed attempts
+    don't poison the rollback chain. Defaults False for backward compatibility.
+    """
     matches = [e for e in iter_entries() if e.get("emi_id") == emi_id]
+    if only_successful:
+        matches = [e for e in matches if _entry_succeeded(e)]
     return matches[-1] if matches else None
 
 

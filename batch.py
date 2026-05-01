@@ -80,9 +80,20 @@ def parse_blocks(text: str) -> list[dict]:
 
 
 def coerce_amount(s: str) -> float:
-    """₹1,50,000 / Rs 150000 / 150000.00 -> 150000.0"""
-    cleaned = re.sub(r"[^\d.\-]", "", s or "")
-    if not cleaned:
+    """₹1,50,000 / Rs. 1,50,000 / INR 150000 / 150000.00 -> 150000.0
+
+    Handles common Indian currency prefixes (Rs / Rs. / INR / ₹), thousand
+    separators (commas), and decimal points. The naive `re.sub(r'[^\\d.\\-]', '')`
+    approach kept the dot in `Rs.` and produced `.150000` -> 0.15 — strip
+    currency tokens FIRST, then drop commas, only then strip remaining junk.
+    """
+    if not s:
+        raise ValueError(f"could not parse number from {s!r}")
+    cleaned = re.sub(r"(?i)\b(rs|inr|usd|eur|gbp)\b\.?", "", s)
+    cleaned = re.sub(r"[₹$€£]", "", cleaned)  # ₹ $ € £
+    cleaned = cleaned.replace(",", "")
+    cleaned = re.sub(r"[^\d.\-]", "", cleaned)
+    if not cleaned or cleaned in (".", "-", "-.", ".-"):
         raise ValueError(f"could not parse number from {s!r}")
     return float(cleaned)
 

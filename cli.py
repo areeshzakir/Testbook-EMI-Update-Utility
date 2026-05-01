@@ -413,9 +413,22 @@ def cmd_batch(args: argparse.Namespace) -> int:
 
 
 def cmd_undo(args: argparse.Namespace) -> int:
-    prev = audit.last_for_emi_id(args.emi_id)
+    # Skip failed audit entries — re-firing their `before` would skip past
+    # the last actually-applied plan and corrupt the rollback chain.
+    prev = audit.last_for_emi_id(args.emi_id, only_successful=True)
     if prev is None:
-        print(f"✗ no audit entry found for emi_id={args.emi_id}", file=sys.stderr)
+        # Fall back to checking if entries exist at all to give a clearer message
+        any_entry = audit.last_for_emi_id(args.emi_id)
+        if any_entry is None:
+            print(f"✗ no audit entry found for emi_id={args.emi_id}", file=sys.stderr)
+        else:
+            print(
+                f"✗ no SUCCESSFUL audit entry found for emi_id={args.emi_id}. "
+                f"All recorded attempts failed (non-200 or success:false). "
+                f"Nothing to undo — LMS state is unchanged from before the "
+                f"failed attempts.",
+                file=sys.stderr,
+            )
         return 1
     before = prev.get("before") or {}
     revert_emi = _safe_int(before.get("emi"))
