@@ -38,8 +38,16 @@ LOGIN_HEADERS = {
 }
 
 
-class LoginNotConfigured(RuntimeError):
-    """Raised when login() is called but the LMS auth endpoint hasn't been wired up."""
+class LoginError(RuntimeError):
+    """Base class for login failures. Catch this to handle every login path uniformly."""
+
+
+class LoginNotConfigured(LoginError):
+    """Missing required config (.env keys, runtime deps). Recoverable by user fixing config."""
+
+
+class LoginFailed(LoginError):
+    """Live login attempt failed: bad creds, server error, network timeout, contract change."""
 
 
 def _now() -> datetime:
@@ -146,35 +154,42 @@ def login() -> str:
         )
 
     creds = _read_env()
-    otp_code = pyotp.TOTP(creds["LMS_TOTP_SEED"]).now()
 
-    resp = requests.post(
-        LOGIN_URL,
-        files={
-            "email": (None, creds["LMS_EMAIL"]),
-            "password": (None, creds["LMS_PASSWORD"]),
-            "otp": (None, otp_code),
-        },
-        headers=LOGIN_HEADERS,
-        timeout=30,
-    )
+    try:
+        otp_code = pyotp.TOTP(creds["LMS_TOTP_SEED"]).now()
+    except Exception as e:
+        raise LoginFailed(f"could not generate TOTP from LMS_TOTP_SEED: {e}") from e
+
+    try:
+        resp = requests.post(
+            LOGIN_URL,
+            files={
+                "email": (None, creds["LMS_EMAIL"]),
+                "password": (None, creds["LMS_PASSWORD"]),
+                "otp": (None, otp_code),
+            },
+            headers=LOGIN_HEADERS,
+            timeout=30,
+        )
+    except requests.RequestException as e:
+        raise LoginFailed(f"login network error: {e}") from e
 
     if resp.status_code != 200:
-        raise RuntimeError(
+        raise LoginFailed(
             f"login HTTP {resp.status_code}: {resp.text[:300]}"
         )
 
     try:
         body = resp.json()
-    except ValueError:
-        raise RuntimeError(f"login response not JSON: {resp.text[:300]}")
+    except ValueError as e:
+        raise LoginFailed(f"login response not JSON: {resp.text[:300]}") from e
 
     if not body.get("success"):
-        raise RuntimeError(f"login response success=false: {body}")
+        raise LoginFailed(f"login response success=false: {body}")
 
     token = (body.get("data") or {}).get("token")
     if not token:
-        raise RuntimeError(f"login response missing data.token: {body}")
+        raise LoginFailed(f"login response missing data.token: {body}")
 
     write_cache(token, expires_at=_jwt_expiry(token))
     return token

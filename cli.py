@@ -58,7 +58,11 @@ def _api_succeeded(status: int, body: str) -> bool:
 
 
 def _resolve_token(arg_token: str | None, allow_login: bool = True) -> str:
-    """Pick the bearer: explicit arg > env var > cache > login()."""
+    """Pick the bearer: explicit arg > env var > cache > login().
+
+    Raises AuthFailed on any login problem so callers can map to a controlled
+    exit code instead of bubbling up a traceback.
+    """
     if arg_token:
         return arg_token
     env = os.environ.get("LMS_BEARER")
@@ -68,11 +72,11 @@ def _resolve_token(arg_token: str | None, allow_login: bool = True) -> str:
     if cached:
         return cached
     if not allow_login:
-        raise SystemExit("✗ no token available; pass --token or run `emi login`")
+        raise AuthFailed("no token available; pass --token or run `emi login`")
     try:
         return auth.login()
-    except auth.LoginNotConfigured as e:
-        raise SystemExit(f"✗ {e}")
+    except auth.LoginError as e:
+        raise AuthFailed(str(e)) from e
 
 
 def _refresh_token() -> str:
@@ -93,9 +97,7 @@ def _fire_with_retry(emi_id: str, emi_amount: int, tenure: int,
     except TokenExpired:
         try:
             new_token = _refresh_token()
-        except auth.LoginNotConfigured as e:
-            raise AuthFailed(f"token rejected and auto-login unavailable: {e}") from e
-        except Exception as e:
+        except auth.LoginError as e:
             raise AuthFailed(f"token rejected; auto-login failed: {e}") from e
         try:
             status, body = fire_update(emi_id, emi_amount, tenure, new_token)
@@ -117,6 +119,9 @@ def cmd_login(args: argparse.Namespace) -> int:
     except auth.LoginNotConfigured as e:
         print(f"✗ {e}", file=sys.stderr)
         return 5
+    except auth.LoginFailed as e:
+        print(f"✗ login failed: {e}", file=sys.stderr)
+        return 4
     print(f"✓ token cached at {auth.CACHE_PATH}")
     print(f"  bearer prefix: {token[:20]}…")
     return 0
@@ -125,19 +130,50 @@ def cmd_login(args: argparse.Namespace) -> int:
 # Subcommand: update ----------------------------------------------------------
 
 
-def _select_one_record(rows: list[dict], emi_id: str | None) -> dict | None:
-    if emi_id:
-        rows = [r for r in rows if r.get("emiId") == emi_id]
+class _RecordSelection:
+    """Discriminated outcome of `_select_one_record`. Lets the caller map
+    each case to its own exit code + message instead of collapsing all
+    no-row outcomes onto a single None."""
+
+    class Found:
+        def __init__(self, row: dict) -> None: self.row = row
+
+    class NotFound: ...
+    class FilteredOut:
+        def __init__(self, emi_id: str) -> None: self.emi_id = emi_id
+
+    class Ambiguous:
+        def __init__(self, rows: list[dict]) -> None: self.rows = rows
+
+
+def _select_one_record(rows: list[dict], emi_id: str | None):
+    """Pick exactly one row. Return a `_RecordSelection.*` instance describing
+    the outcome:
+      Found       — exactly one match (post --emi-id filter if supplied)
+      NotFound    — phone matched zero rows
+      FilteredOut — phone matched, but --emi-id filter zeroed the set
+      Ambiguous   — multiple matches and no --emi-id supplied
+    """
     if not rows:
-        return None
+        return _RecordSelection.NotFound()
+    if emi_id:
+        filtered = [r for r in rows if r.get("emiId") == emi_id]
+        if not filtered:
+            return _RecordSelection.FilteredOut(emi_id)
+        if len(filtered) > 1:
+            return _RecordSelection.Ambiguous(filtered)
+        return _RecordSelection.Found(filtered[0])
     if len(rows) > 1:
-        print(f"⚠️  {len(rows)} matching records — rerun with --emi-id <id>:")
-        for r in rows:
-            print(f"   • {r.get('emiId')}  {r.get('StudentName')}  "
-                  f"{r.get('courseName')}  total={r.get('TotalAmount')}  "
-                  f"paid={r.get('paidAmount')}  status={r.get('status')}")
-        return None
-    return rows[0]
+        return _RecordSelection.Ambiguous(rows)
+    return _RecordSelection.Found(rows[0])
+
+
+def _print_ambiguous(rows: list[dict]) -> None:
+    print(f"⚠️  {len(rows)} matching records — rerun with --emi-id <id>:")
+    for r in rows:
+        print(f"   • {r.get('emiId')}  {r.get('StudentName')}  "
+              f"{r.get('courseName')}  total={r.get('TotalAmount')}  "
+              f"paid={r.get('paidAmount')}  status={r.get('status')}")
 
 
 def _print_match(row: dict) -> None:
@@ -174,12 +210,21 @@ def cmd_update(args: argparse.Namespace) -> int:
     csv_text = fetch_csv(QUERY_CSV_URL)
     print(f"→ Searching for phone …{args.phone[-10:]}")
     rows = find_records_by_phone(csv_text, args.phone)
-    if not rows:
-        print("✗ No matching record found.")
+    sel = _select_one_record(rows, args.emi_id)
+    if isinstance(sel, _RecordSelection.NotFound):
+        print(f"✗ No record found for phone …{args.phone[-10:]}.", file=sys.stderr)
         return 1
-    row = _select_one_record(rows, args.emi_id)
-    if row is None:
+    if isinstance(sel, _RecordSelection.FilteredOut):
+        print(
+            f"✗ Phone matched, but no record has emiId={sel.emi_id}. "
+            f"Drop --emi-id to see the available matches.",
+            file=sys.stderr,
+        )
+        return 1
+    if isinstance(sel, _RecordSelection.Ambiguous):
+        _print_ambiguous(sel.rows)
         return 2
+    row = sel.row
     _print_match(row)
 
     query_total = float(row.get("TotalAmount") or 0)
@@ -207,7 +252,11 @@ def cmd_update(args: argparse.Namespace) -> int:
               f"installmentAmount={args.emi}, numberOfInstallments={args.tenure}")
         return 0
 
-    token = _resolve_token(args.token)
+    try:
+        token = _resolve_token(args.token)
+    except AuthFailed as e:
+        print(f"✗ {e}", file=sys.stderr)
+        return 4
     emi_id = row.get("emiId")
     print()
     print(f"→ POST update-installments  emiId={emi_id}  "
@@ -258,7 +307,14 @@ def cmd_batch(args: argparse.Namespace) -> int:
     print(f"→ {len(records)} record(s) parsed. Fetching transactions CSV…")
     csv_text = fetch_csv(QUERY_CSV_URL)
 
-    token = None if args.dry_run else _resolve_token(args.token)
+    if args.dry_run:
+        token = None
+    else:
+        try:
+            token = _resolve_token(args.token)
+        except AuthFailed as e:
+            print(f"✗ {e}", file=sys.stderr)
+            return 4
     summary = []
 
     for i, rec in enumerate(records, 1):
@@ -351,7 +407,11 @@ def cmd_undo(args: argparse.Namespace) -> int:
     if args.dry_run:
         print("✓ Dry-run OK — would re-fire previous plan.")
         return 0
-    token = _resolve_token(args.token)
+    try:
+        token = _resolve_token(args.token)
+    except AuthFailed as e:
+        print(f"✗ {e}", file=sys.stderr)
+        return 4
     revert_emi = int(before["emi"])
     revert_tenure = int(before["tenure"])
     try:
