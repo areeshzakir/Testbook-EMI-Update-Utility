@@ -80,6 +80,81 @@ python cli.py update --phone ... --sale ... --down ... --emi ... --tenure ... \
 
 Or set `LMS_BEARER=...` in `.env`.
 
+## Token API (HTTP endpoint)
+
+`token_api.py` exposes a single HTTP endpoint that returns a working LMS bearer using the same email + password + TOTP-seed flow as the CLI. Use it when other tools / scripts want a token via HTTP instead of importing Python.
+
+### Setup
+
+1. `pip install -r requirements.txt` (pulls in `fastapi` + `uvicorn`).
+2. Add a shared secret to `.env`:
+
+   ```
+   TOKEN_API_KEY=<generate-a-random-string>
+   ```
+
+3. Start the server:
+
+   ```bash
+   uvicorn token_api:app --host 127.0.0.1 --port 8765
+   ```
+
+   Default bind is `127.0.0.1` so the endpoint stays local. The shared-secret check still runs if you later expose it.
+
+### Endpoints
+
+- `GET /healthz` → `{"ok": true}`. No auth.
+- `GET /token?force=false` → `{token, fetched_at, expires_at, cached}`. Requires `X-API-Key` header. `force=true` bypasses the cache and forces a fresh login.
+
+### Calling
+
+```bash
+curl -H "X-API-Key: $TOKEN_API_KEY" http://127.0.0.1:8765/token
+curl -H "X-API-Key: $TOKEN_API_KEY" "http://127.0.0.1:8765/token?force=true"
+```
+
+OpenAPI docs at `http://127.0.0.1:8765/docs`.
+
+### Errors
+
+| Status | Meaning |
+|---|---|
+| 401 | Missing/invalid `X-API-Key`. |
+| 500 | `TOKEN_API_KEY` not set on server, or `LoginNotConfigured` (missing `LMS_*` env keys / runtime deps). |
+| 502 | `LoginFailed` (LMS network error, bad creds, contract change). |
+
+### Deploy on Railway
+
+The repo ships with `Procfile` + `railway.json` so a fresh Railway service runs out of the box.
+
+1. Generate a strong API key:
+
+   ```bash
+   python -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+2. Railway dashboard → **New Project** → **Deploy from GitHub repo** → pick this repo + branch.
+3. Add **four** environment variables in the service's **Variables** tab:
+
+   | Variable | Value |
+   |---|---|
+   | `LMS_EMAIL` | LMS admin email |
+   | `LMS_PASSWORD` | LMS admin password |
+   | `LMS_TOTP_SEED` | base32 TOTP seed (from `decode_totp.py`) |
+   | `TOKEN_API_KEY` | the random string from step 1 |
+
+4. Railway picks up `railway.json` automatically: builds via Nixpacks, runs `uvicorn token_api:app --host 0.0.0.0 --port $PORT`, healthchecks `/healthz`.
+5. Service URL appears in the dashboard (e.g. `https://<svc>.up.railway.app`). Test:
+
+   ```bash
+   curl https://<svc>.up.railway.app/healthz
+   curl -H "X-API-Key: $TOKEN_API_KEY" https://<svc>.up.railway.app/token
+   ```
+
+Optional: attach a Railway **Volume** mounted at `/data` and add env var `EMI_TOKEN_CACHE=/data/token.json` so the bearer cache survives redeploys. Without it, each redeploy means the next request triggers a fresh LMS login (still works, just slower).
+
+Security: `LMS_TOTP_SEED` in Railway env vars = your LMS account is fully accessible to anyone who can read those vars. Treat the Railway project like production credentials. Rotate `TOKEN_API_KEY` if you suspect leakage.
+
 ## Files
 
 | File | Role |
@@ -87,6 +162,7 @@ Or set `LMS_BEARER=...` in `.env`.
 | `cli.py` | Subcommand dispatcher. `update`/`batch`/`undo`/`login`/`decode-totp`. |
 | `update_emi.py` | Reusable lib: CSV fetch, phone lookup, math checks, `fire_update`, `TokenExpired`. |
 | `auth.py` | Token cache + `login()` (login body pending endpoint capture). |
+| `token_api.py` | FastAPI server exposing `GET /token` for HTTP callers. |
 | `batch.py` | Multi-block stdin parser. |
 | `audit.py` | JSONL append + `last_for_emi_id` + `undo` helper. |
 | `decode_totp.py` | Authenticator export → base32 seed. |
