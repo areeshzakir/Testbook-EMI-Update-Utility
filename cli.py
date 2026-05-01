@@ -367,8 +367,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
 
         emi_id = row.get("emiId")
         before = {
-            "emi": int(float(row.get("firstEmi_amountToPay") or 0)) or None,
-            "tenure": int(float(row.get("Total_emis") or 0)) or None,
+            "emi": _safe_int(row.get("firstEmi_amountToPay")),
+            "tenure": _safe_int(row.get("Total_emis")),
         }
         try:
             status, body, token = _fire_with_retry(emi_id, rec["emi"], rec["tenure"], token)

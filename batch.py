@@ -41,10 +41,22 @@ def _norm(label: str) -> str:
 
 
 def _to_canonical(label: str) -> str | None:
+    """Resolve a (possibly slash-separated) label to a canonical key.
+
+    SKILL.md documents label combos like `Sale Amount / Course Fee / Offered Fees`,
+    `Contact / Mobile`, and `EMI Tenure (months / installments)`. Users paste those
+    verbatim. Try the whole normalized label first, then each `/`-separated fragment.
+    """
     n = _norm(label)
     for alias, canon in _ALIAS_TABLE:
         if n == alias:
             return canon
+    if "/" in n:
+        for fragment in n.split("/"):
+            fragment = fragment.strip()
+            for alias, canon in _ALIAS_TABLE:
+                if fragment == alias:
+                    return canon
     return None
 
 
