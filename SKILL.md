@@ -149,17 +149,32 @@ Use ⚠️ and ✏️ markers next to fields that were flagged or auto-corrected
 - **Idempotency**: the endpoint overwrites the plan. Re-firing with the same params is safe but unnecessary.
 - **Method**: must be POST. Other methods return 405.
 
-## Helper script
+## Helper CLI
 
-`update_emi.py` in this skill folder bundles the lookup + math checks + update into one command:
+The skill folder ships a small `cli.py` that bundles lookup + math checks + update + auto-login + batch + audit + undo. Subcommands:
 
 ```bash
-python update_emi.py \
-  --phone 6305774800 \
-  --sale 150000 --down 16500 \
-  --emi 10270 --tenure 13 \
-  --token "Bearer eyJhbG..." \
-  [--dry-run] [--sale-tolerance 10] [--emi-tolerance 100]
+python cli.py login                          # force fresh login + cache token
+python cli.py update --phone N --sale S --down D --emi E --tenure T  [--dry-run]
+python cli.py batch  [--dry-run]              # reads multi-block stdin
+python cli.py undo   --emi-id <id>            # revert most recent update
+python cli.py decode-totp --uri 'otpauth-migration://...'   # one-time setup
 ```
 
-`--dry-run` performs the lookup and math checks without firing the update. Use it for verification before live runs. Without `--dry-run`, the script will refuse to fire if any tolerance is violated and will print the suggested corrected plan instead.
+`update_emi.py` is now a reusable library (no `__main__`). Math-check tolerances and behaviour are unchanged from the prior workflow.
+
+### Auto-login
+
+Credentials live in `.env` (gitignored): `LMS_EMAIL`, `LMS_PASSWORD`, `LMS_TOTP_SEED`, `LMS_LOGIN_URL`. The TOTP seed is recovered once via Google Authenticator's "Transfer accounts → Export" flow and decoded with `cli.py decode-totp`.
+
+The bearer is cached at `~/.cache/testbook-emi/token.json`. When `update` or `batch` hits a 401, it auto-refreshes by re-running login and retries once. No manual paste from DevTools needed (once `auth.py` is wired with the LMS endpoint).
+
+While `auth.py` is awaiting endpoint capture, pass `--token` or set `LMS_BEARER` in `.env`.
+
+### Audit + undo
+
+Every fired update is appended to `audit.jsonl` (gitignored). `cli.py undo --emi-id <id>` reads the most recent entry for that emi_id and re-fires the previous plan, recording the undo as a new audit line tagged `kind=undo`.
+
+### Batch
+
+`cli.py batch` reads from stdin. Format: one or more learner blocks separated by blank lines, using the labels listed under "Required Inputs" above. Each record runs the same lookup → math → fire pipeline; failures don't abort the batch — they show in the summary table at the end.

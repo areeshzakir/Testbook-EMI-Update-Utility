@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Testbook EMI update CLI.
+
+Subcommands:
+    emi login               # force a fresh login + cache token
+    emi update --phone N --sale ... [--dry-run]
+    emi batch  [--dry-run]   # reads stdin
+    emi undo   --emi-id <id>
+    emi decode-totp --uri ... | --qr ...
+"""
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+import audit
+import auth
+import batch
+import decode_totp
+import update_emi
+from update_emi import (
+    QUERY_CSV_URL,
+    TokenExpired,
+    fetch_csv,
+    find_records_by_phone,
+    fire_update,
+    fmt_inr,
+    math_check,
+)
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).parent / ".env")
+except ImportError:
+    pass
+
+
+def _resolve_token(arg_token: str | None, allow_login: bool = True) -> str:
+    """Pick the bearer: explicit arg > env var > cache > login()."""
+    if arg_token:
+        return arg_token
+    env = os.environ.get("LMS_BEARER")
+    if env:
+        return env
+    cached = auth.cached_token()
+    if cached:
+        return cached
+    if not allow_login:
+        raise SystemExit("✗ no token available; pass --token or run `emi login`")
+    try:
+        return auth.login()
+    except auth.LoginNotConfigured as e:
+        raise SystemExit(f"✗ {e}")
+
+
+def _refresh_token() -> str:
+    """Force a fresh login. Used as 401 retry."""
+    auth.clear_cache()
+    return auth.login()
+
+
+def _fire_with_retry(emi_id: str, emi_amount: int, tenure: int,
+                     token: str) -> tuple[int, str, str]:
+    """fire_update + one auto-refresh retry on TokenExpired.
+
+    Returns (status, body, token_used).
+    """
+    try:
+        status, body = fire_update(emi_id, emi_amount, tenure, token)
+        return status, body, token
+    except TokenExpired:
+        try:
+            new_token = _refresh_token()
+        except auth.LoginNotConfigured as e:
+            raise SystemExit(f"✗ token rejected and auto-login unavailable: {e}")
+        status, body = fire_update(emi_id, emi_amount, tenure, new_token)
+        return status, body, new_token
+
+
+# Subcommand: login -----------------------------------------------------------
+
+
+def cmd_login(args: argparse.Namespace) -> int:
+    try:
+        token = auth.login()
+    except auth.LoginNotConfigured as e:
+        print(f"✗ {e}", file=sys.stderr)
+        return 5
+    print(f"✓ token cached at {auth.CACHE_PATH}")
+    print(f"  bearer prefix: {token[:20]}…")
+    return 0
+
+
+# Subcommand: update ----------------------------------------------------------
+
+
+def _select_one_record(rows: list[dict], emi_id: str | None) -> dict | None:
+    if emi_id:
+        rows = [r for r in rows if r.get("emiId") == emi_id]
+    if not rows:
+        return None
+    if len(rows) > 1:
+        print(f"⚠️  {len(rows)} matching records — rerun with --emi-id <id>:")
+        for r in rows:
+            print(f"   • {r.get('emiId')}  {r.get('StudentName')}  "
+                  f"{r.get('courseName')}  total={r.get('TotalAmount')}  "
+                  f"paid={r.get('paidAmount')}  status={r.get('status')}")
+        return None
+    return rows[0]
+
+
+def _print_match(row: dict) -> None:
+    print(f"✓ Match: {row.get('StudentName')}  contact={row.get('StudentContact')}  "
+          f"emiId={row.get('emiId')}")
+    print(f"  course   : {row.get('courseName')}")
+    print(f"  status   : {row.get('status')}  mandate={row.get('mandateStatus')}")
+    print(f"  total    : {fmt_inr(row.get('TotalAmount') or 0)}  "
+          f"paid={fmt_inr(row.get('paidAmount') or 0)}")
+    print(f"  due/last : {row.get('firstEmi_dueOn')}  →  {row.get('lastEmiDate')}")
+
+
+def _print_math(args: argparse.Namespace, res: dict) -> None:
+    print()
+    print(f"→ Math checks (sale ±{fmt_inr(args.sale_tolerance)}, "
+          f"emi ±{fmt_inr(args.emi_tolerance)}):")
+    print(f"  remaining  : {fmt_inr(res['remaining'])}")
+    print(f"  plan total : {fmt_inr(res['plan_total'])}  "
+          f"(Δ {fmt_inr(res['plan_delta'])})")
+    for f in res["flags"]:
+        print(f"  ⚠️  {f}")
+    for i in res["issues"]:
+        print(f"  ✗ {i}")
+    if res["issues"] and res["suggestions"]:
+        print()
+        print("Suggested corrected plans:")
+        for label, s in res["suggestions"].items():
+            print(f"  • {label}: {s['tenure']} × {fmt_inr(s['emi'])} "
+                  f"= {fmt_inr(s['total'])}  (Δ {fmt_inr(s['delta_vs_remaining'])})")
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    print(f"→ Fetching transactions CSV…")
+    csv_text = fetch_csv(QUERY_CSV_URL)
+    print(f"→ Searching for phone …{args.phone[-10:]}")
+    rows = find_records_by_phone(csv_text, args.phone)
+    if not rows:
+        print("✗ No matching record found.")
+        return 1
+    row = _select_one_record(rows, args.emi_id)
+    if row is None:
+        return 2
+    _print_match(row)
+
+    query_total = float(row.get("TotalAmount") or 0)
+    query_paid = float(row.get("paidAmount") or 0)
+    res = math_check(
+        stated_sale=args.sale,
+        stated_down=args.down,
+        stated_emi=args.emi,
+        stated_tenure=args.tenure,
+        query_total=query_total,
+        query_paid=query_paid,
+        sale_tol=args.sale_tolerance,
+        emi_tol=args.emi_tolerance,
+    )
+    _print_math(args, res)
+
+    if res["issues"] and not args.force:
+        print()
+        print("Tolerances violated. Re-run with corrected --emi/--tenure, or --force to override.")
+        return 3
+
+    if args.dry_run:
+        print()
+        print(f"✓ Dry-run OK — would POST: emiId={row.get('emiId')}, "
+              f"installmentAmount={args.emi}, numberOfInstallments={args.tenure}")
+        return 0
+
+    token = _resolve_token(args.token)
+    emi_id = row.get("emiId")
+    print()
+    print(f"→ POST update-installments  emiId={emi_id}  "
+          f"installmentAmount={args.emi}  numberOfInstallments={args.tenure}")
+
+    before = {
+        "emi": int(float(row.get("firstEmi_amountToPay") or 0)) or None,
+        "tenure": int(float(row.get("Total_emis") or 0)) or None,
+    }
+    status, body, _ = _fire_with_retry(emi_id, args.emi, args.tenure, token)
+    print(f"  HTTP {status}")
+    print(f"  {body.strip()}")
+
+    audit.record_update(
+        emi_id=emi_id,
+        learner_name=row.get("StudentName"),
+        before=before,
+        after={"emi": args.emi, "tenure": args.tenure},
+        http_status=status,
+        response_body=body,
+    )
+
+    if status != 200:
+        return 4
+    try:
+        if json.loads(body).get("success") is True:
+            return 0
+    except json.JSONDecodeError:
+        pass
+    return 4
+
+
+# Subcommand: batch -----------------------------------------------------------
+
+
+def cmd_batch(args: argparse.Namespace) -> int:
+    text = batch.read_stdin()
+    blocks = batch.parse_blocks(text)
+    if not blocks:
+        print("✗ no records parsed from stdin", file=sys.stderr)
+        return 5
+
+    records = []
+    for i, raw in enumerate(blocks, 1):
+        try:
+            records.append(batch.normalize_record(raw))
+        except ValueError as e:
+            print(f"✗ block {i}: {e}", file=sys.stderr)
+            return 5
+
+    print(f"→ {len(records)} record(s) parsed. Fetching transactions CSV…")
+    csv_text = fetch_csv(QUERY_CSV_URL)
+
+    token = None if args.dry_run else _resolve_token(args.token)
+    summary = []
+
+    for i, rec in enumerate(records, 1):
+        print()
+        print(f"── Record {i}/{len(records)}: {rec.get('name') or rec['phone']} ──")
+        rows = find_records_by_phone(csv_text, rec["phone"])
+        if not rows:
+            print("✗ no match")
+            summary.append((rec, None, "no_match"))
+            continue
+        if len(rows) > 1:
+            print(f"⚠️  {len(rows)} matches — skipping (use single `update` with --emi-id)")
+            summary.append((rec, None, "ambiguous"))
+            continue
+        row = rows[0]
+        _print_match(row)
+
+        res = math_check(
+            stated_sale=rec["sale"], stated_down=rec["down"],
+            stated_emi=rec["emi"], stated_tenure=rec["tenure"],
+            query_total=float(row.get("TotalAmount") or 0),
+            query_paid=float(row.get("paidAmount") or 0),
+            sale_tol=args.sale_tolerance, emi_tol=args.emi_tolerance,
+        )
+        _print_math(args, res)
+
+        if res["issues"] and not args.force:
+            summary.append((rec, row, "tolerance_violation"))
+            continue
+        if args.dry_run:
+            summary.append((rec, row, "dry_run_ok"))
+            continue
+
+        emi_id = row.get("emiId")
+        before = {
+            "emi": int(float(row.get("firstEmi_amountToPay") or 0)) or None,
+            "tenure": int(float(row.get("Total_emis") or 0)) or None,
+        }
+        status, body, token = _fire_with_retry(emi_id, rec["emi"], rec["tenure"], token)
+        print(f"  HTTP {status}: {body.strip()}")
+        audit.record_update(
+            emi_id=emi_id,
+            learner_name=row.get("StudentName"),
+            before=before,
+            after={"emi": rec["emi"], "tenure": rec["tenure"]},
+            http_status=status,
+            response_body=body,
+        )
+        summary.append((rec, row, "fired_ok" if status == 200 else f"http_{status}"))
+
+    print()
+    print("── Batch summary ──")
+    print(f"{'#':<3} {'Phone':<12} {'EMI ID':<28} {'Outcome':<22}")
+    failures = 0
+    for i, (rec, row, outcome) in enumerate(summary, 1):
+        emi_id = (row or {}).get("emiId", "-")
+        if outcome not in ("fired_ok", "dry_run_ok"):
+            failures += 1
+        print(f"{i:<3} {rec['phone']:<12} {emi_id:<28} {outcome:<22}")
+    return 6 if failures else 0
+
+
+# Subcommand: undo ------------------------------------------------------------
+
+
+def cmd_undo(args: argparse.Namespace) -> int:
+    prev = audit.last_for_emi_id(args.emi_id)
+    if prev is None:
+        print(f"✗ no audit entry found for emi_id={args.emi_id}", file=sys.stderr)
+        return 1
+    before = prev["before"]
+    print(f"→ Reverting emi_id={args.emi_id} to "
+          f"emi=₹{before.get('emi')} tenure={before.get('tenure')} "
+          f"(from prior {prev['kind']} at {prev['ts']})")
+    if args.dry_run:
+        print("✓ Dry-run OK — would re-fire previous plan.")
+        return 0
+    token = _resolve_token(args.token)
+    try:
+        # Use the audit.undo helper but we want retry-on-401 behaviour, so call directly
+        revert_emi = int(before["emi"])
+        revert_tenure = int(before["tenure"])
+        status, body, _ = _fire_with_retry(args.emi_id, revert_emi, revert_tenure, token)
+        audit.record_update(
+            emi_id=args.emi_id,
+            learner_name=prev.get("learner_name"),
+            before=prev["after"],
+            after={"emi": revert_emi, "tenure": revert_tenure},
+            http_status=status,
+            response_body=body,
+            kind="undo",
+        )
+        print(f"  HTTP {status}: {body.strip()}")
+        return 0 if status == 200 else 4
+    except LookupError as e:
+        print(f"✗ {e}", file=sys.stderr)
+        return 1
+
+
+# Subcommand: decode-totp -----------------------------------------------------
+
+
+def cmd_decode_totp(args: argparse.Namespace) -> int:
+    sys.argv = ["decode_totp.py"]
+    if args.uri:
+        sys.argv += ["--uri", args.uri]
+    if args.qr:
+        sys.argv += ["--qr", args.qr]
+    return decode_totp.main()
+
+
+# argparse wiring -------------------------------------------------------------
+
+
+def _add_tolerance_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--sale-tolerance", type=float, default=10,
+                   help="sale amount ± tolerance (default 10)")
+    p.add_argument("--emi-tolerance", type=float, default=100,
+                   help="EMI plan total ± tolerance (default 100)")
+
+
+def _add_token_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--token", help="Bearer token (with or without 'Bearer ' prefix). "
+                                   "Falls back to cache, then auto-login.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="emi", description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_login = sub.add_parser("login", help="force a fresh login + cache token")
+    p_login.set_defaults(func=cmd_login)
+
+    p_upd = sub.add_parser("update", help="update one EMI plan by phone")
+    p_upd.add_argument("--phone", required=True)
+    p_upd.add_argument("--sale", type=float, required=True)
+    p_upd.add_argument("--down", type=float, required=True)
+    p_upd.add_argument("--emi", type=int, required=True)
+    p_upd.add_argument("--tenure", type=int, required=True)
+    p_upd.add_argument("--emi-id", help="explicit EMI ID (when phone has multiple matches)")
+    p_upd.add_argument("--dry-run", action="store_true")
+    p_upd.add_argument("--force", action="store_true")
+    _add_tolerance_args(p_upd)
+    _add_token_arg(p_upd)
+    p_upd.set_defaults(func=cmd_update)
+
+    p_batch = sub.add_parser("batch", help="process pasted multi-block records from stdin")
+    p_batch.add_argument("--dry-run", action="store_true")
+    p_batch.add_argument("--force", action="store_true")
+    _add_tolerance_args(p_batch)
+    _add_token_arg(p_batch)
+    p_batch.set_defaults(func=cmd_batch)
+
+    p_undo = sub.add_parser("undo", help="revert most recent update for an emi_id")
+    p_undo.add_argument("--emi-id", required=True)
+    p_undo.add_argument("--dry-run", action="store_true")
+    _add_token_arg(p_undo)
+    p_undo.set_defaults(func=cmd_undo)
+
+    p_dt = sub.add_parser("decode-totp", help="decode Authenticator export to base32 seed")
+    src = p_dt.add_mutually_exclusive_group(required=True)
+    src.add_argument("--uri")
+    src.add_argument("--qr")
+    p_dt.set_defaults(func=cmd_decode_totp)
+
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
