@@ -37,6 +37,11 @@ except ImportError:
     pass
 
 
+class AuthFailed(Exception):
+    """Raised when auto-login + retry both fail. Caller decides whether to
+    abort, mark a single record failed, or break a batch loop."""
+
+
 def _resolve_token(arg_token: str | None, allow_login: bool = True) -> str:
     """Pick the bearer: explicit arg > env var > cache > login()."""
     if arg_token:
@@ -74,9 +79,18 @@ def _fire_with_retry(emi_id: str, emi_amount: int, tenure: int,
         try:
             new_token = _refresh_token()
         except auth.LoginNotConfigured as e:
-            raise SystemExit(f"✗ token rejected and auto-login unavailable: {e}")
-        status, body = fire_update(emi_id, emi_amount, tenure, new_token)
-        return status, body, new_token
+            raise AuthFailed(f"token rejected and auto-login unavailable: {e}") from e
+        except Exception as e:
+            raise AuthFailed(f"token rejected; auto-login failed: {e}") from e
+        try:
+            status, body = fire_update(emi_id, emi_amount, tenure, new_token)
+            return status, body, new_token
+        except TokenExpired as e:
+            raise AuthFailed(
+                "token rejected twice (after auto-login). "
+                "Likely causes: bad TOTP seed, password changed, account locked, "
+                f"or LMS auth contract changed. Underlying response: {e}"
+            ) from e
 
 
 # Subcommand: login -----------------------------------------------------------
@@ -188,7 +202,11 @@ def cmd_update(args: argparse.Namespace) -> int:
         "emi": int(float(row.get("firstEmi_amountToPay") or 0)) or None,
         "tenure": int(float(row.get("Total_emis") or 0)) or None,
     }
-    status, body, _ = _fire_with_retry(emi_id, args.emi, args.tenure, token)
+    try:
+        status, body, _ = _fire_with_retry(emi_id, args.emi, args.tenure, token)
+    except AuthFailed as e:
+        print(f"✗ auth failed: {e}", file=sys.stderr)
+        return 4
     print(f"  HTTP {status}")
     print(f"  {body.strip()}")
 
@@ -271,7 +289,16 @@ def cmd_batch(args: argparse.Namespace) -> int:
             "emi": int(float(row.get("firstEmi_amountToPay") or 0)) or None,
             "tenure": int(float(row.get("Total_emis") or 0)) or None,
         }
-        status, body, token = _fire_with_retry(emi_id, rec["emi"], rec["tenure"], token)
+        try:
+            status, body, token = _fire_with_retry(emi_id, rec["emi"], rec["tenure"], token)
+        except AuthFailed as e:
+            # Auth is broken globally; remaining records will all fail the same way.
+            # Mark this record + remaining as auth_aborted, break the loop.
+            print(f"✗ auth failed: {e}", file=sys.stderr)
+            summary.append((rec, row, "auth_aborted"))
+            for skipped in records[i:]:
+                summary.append((skipped, None, "skipped_auth_aborted"))
+            break
         print(f"  HTTP {status}: {body.strip()}")
         audit.record_update(
             emi_id=emi_id,
@@ -311,25 +338,24 @@ def cmd_undo(args: argparse.Namespace) -> int:
         print("✓ Dry-run OK — would re-fire previous plan.")
         return 0
     token = _resolve_token(args.token)
+    revert_emi = int(before["emi"])
+    revert_tenure = int(before["tenure"])
     try:
-        # Use the audit.undo helper but we want retry-on-401 behaviour, so call directly
-        revert_emi = int(before["emi"])
-        revert_tenure = int(before["tenure"])
         status, body, _ = _fire_with_retry(args.emi_id, revert_emi, revert_tenure, token)
-        audit.record_update(
-            emi_id=args.emi_id,
-            learner_name=prev.get("learner_name"),
-            before=prev["after"],
-            after={"emi": revert_emi, "tenure": revert_tenure},
-            http_status=status,
-            response_body=body,
-            kind="undo",
-        )
-        print(f"  HTTP {status}: {body.strip()}")
-        return 0 if status == 200 else 4
-    except LookupError as e:
-        print(f"✗ {e}", file=sys.stderr)
-        return 1
+    except AuthFailed as e:
+        print(f"✗ auth failed: {e}", file=sys.stderr)
+        return 4
+    audit.record_update(
+        emi_id=args.emi_id,
+        learner_name=prev.get("learner_name"),
+        before=prev["after"],
+        after={"emi": revert_emi, "tenure": revert_tenure},
+        http_status=status,
+        response_body=body,
+        kind="undo",
+    )
+    print(f"  HTTP {status}: {body.strip()}")
+    return 0 if status == 200 else 4
 
 
 # Subcommand: decode-totp -----------------------------------------------------
