@@ -42,6 +42,23 @@ class AuthFailed(Exception):
     abort, mark a single record failed, or break a batch loop."""
 
 
+def _safe_int(value) -> int | None:
+    """Tolerant numeric parser. Returns None for blank, None, 0, or non-numeric.
+
+    Source CSV columns like `firstEmi_amountToPay` and `Total_emis` are
+    sometimes blank, '0', or even 'N/A'. Recording those as `None` in the
+    audit log is correct (the prior plan is unknown, so we can't undo).
+    Letting raw `int(float(...))` traceback on bad input is not.
+    """
+    if value is None:
+        return None
+    try:
+        n = int(float(value))
+    except (TypeError, ValueError):
+        return None
+    return n or None
+
+
 def _api_succeeded(status: int, body: str) -> bool:
     """True only if HTTP 200 AND JSON body has `success: true`.
 
@@ -263,8 +280,8 @@ def cmd_update(args: argparse.Namespace) -> int:
           f"installmentAmount={args.emi}  numberOfInstallments={args.tenure}")
 
     before = {
-        "emi": int(float(row.get("firstEmi_amountToPay") or 0)) or None,
-        "tenure": int(float(row.get("Total_emis") or 0)) or None,
+        "emi": _safe_int(row.get("firstEmi_amountToPay")),
+        "tenure": _safe_int(row.get("Total_emis")),
     }
     try:
         status, body, _ = _fire_with_retry(emi_id, args.emi, args.tenure, token)
@@ -400,10 +417,22 @@ def cmd_undo(args: argparse.Namespace) -> int:
     if prev is None:
         print(f"✗ no audit entry found for emi_id={args.emi_id}", file=sys.stderr)
         return 1
-    before = prev["before"]
+    before = prev.get("before") or {}
+    revert_emi = _safe_int(before.get("emi"))
+    revert_tenure = _safe_int(before.get("tenure"))
+    if revert_emi is None or revert_tenure is None:
+        print(
+            f"✗ cannot undo emi_id={args.emi_id}: prior plan is missing or "
+            f"non-numeric in audit.jsonl (before={before}). Either the source "
+            f"CSV was blank when the update was recorded, or the audit line "
+            f"was hand-edited. Re-run `update` with the correct numbers "
+            f"manually instead.",
+            file=sys.stderr,
+        )
+        return 1
     print(f"→ Reverting emi_id={args.emi_id} to "
-          f"emi=₹{before.get('emi')} tenure={before.get('tenure')} "
-          f"(from prior {prev['kind']} at {prev['ts']})")
+          f"emi=₹{revert_emi} tenure={revert_tenure} "
+          f"(from prior {prev.get('kind', 'update')} at {prev.get('ts', '?')})")
     if args.dry_run:
         print("✓ Dry-run OK — would re-fire previous plan.")
         return 0
@@ -412,8 +441,6 @@ def cmd_undo(args: argparse.Namespace) -> int:
     except AuthFailed as e:
         print(f"✗ {e}", file=sys.stderr)
         return 4
-    revert_emi = int(before["emi"])
-    revert_tenure = int(before["tenure"])
     try:
         status, body, _ = _fire_with_retry(args.emi_id, revert_emi, revert_tenure, token)
     except AuthFailed as e:

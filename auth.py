@@ -160,9 +160,11 @@ def login() -> str:
     except Exception as e:
         raise LoginFailed(f"could not generate TOTP from LMS_TOTP_SEED: {e}") from e
 
+    url = os.environ.get("LMS_LOGIN_URL") or LOGIN_URL
+
     try:
         resp = requests.post(
-            LOGIN_URL,
+            url,
             files={
                 "email": (None, creds["LMS_EMAIL"]),
                 "password": (None, creds["LMS_PASSWORD"]),
