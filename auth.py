@@ -121,6 +121,42 @@ def _jwt_expiry(token: str) -> datetime | None:
     return None
 
 
+def _lenient_b32decode(s: str) -> bytes:
+    """Decode base32 leniently, matching Google Authenticator's behaviour.
+
+    Standard base32 requires the input length (before padding) to fall on
+    valid group boundaries (2, 4, 5, 7, or 8 chars per 8-char block).
+    Google Authenticator and many TOTP apps are more relaxed: they decode
+    each character to 5 bits, concatenate, and truncate to whole bytes.
+    """
+    _B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    bits = ""
+    for c in s.upper():
+        idx = _B32.find(c)
+        if idx < 0:
+            continue  # skip non-base32 chars (spaces, dashes, padding)
+        bits += format(idx, "05b")
+    n = len(bits) // 8
+    return bytes(int(bits[i * 8:(i + 1) * 8], 2) for i in range(n))
+
+
+def _normalize_totp_seed(seed: str) -> str:
+    """Accept a TOTP seed in base32 (possibly with invalid padding) and return
+    a well-formed base32 string that pyotp can consume.
+
+    If the seed is already valid base32, return it (with padding). Otherwise
+    use a lenient bit-level decode (matching Google Authenticator) and
+    re-encode to proper base32.
+    """
+    padded = seed + "=" * (-len(seed) % 8)
+    try:
+        base64.b32decode(padded, casefold=True)
+        return padded
+    except Exception:
+        raw = _lenient_b32decode(seed)
+        return base64.b32encode(raw).decode()
+
+
 def _read_env() -> dict[str, str]:
     """Load .env from repo root via python-dotenv (lazy import). Validate required keys."""
     try:
@@ -156,7 +192,9 @@ def login() -> str:
     creds = _read_env()
 
     try:
-        otp_code = pyotp.TOTP(creds["LMS_TOTP_SEED"]).now()
+        seed = creds["LMS_TOTP_SEED"].strip()
+        seed = _normalize_totp_seed(seed)
+        otp_code = pyotp.TOTP(seed).now()
     except Exception as e:
         raise LoginFailed(f"could not generate TOTP from LMS_TOTP_SEED: {e}") from e
 
