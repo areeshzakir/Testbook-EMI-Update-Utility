@@ -6,6 +6,7 @@ Every update changes a student's EMI installment plan — wrong values mean a st
 
 ## Mandatory rules
 
+0. **Never plan — just execute.** This system is fully configured. Do NOT create plans, design documents, or setup proposals. When the user pastes a message, immediately parse it and start the update workflow. The infrastructure, secrets, and auth are already set up.
 1. **Always dry-run first.** Run `python cli.py update ... --dry-run` before every real update. No exceptions.
 2. **Never fire without explicit user confirmation.** The user must say "yes", "go", "confirm", "proceed", or "do it" before any non-dry-run execution.
 3. **Never use `--force`** unless the user explicitly says "force" or "override". Tolerance violations exist for a reason.
