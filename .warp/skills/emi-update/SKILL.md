@@ -80,7 +80,27 @@ Headers:
 ```
 
 - Method must be **POST**. PATCH/PUT/GET return 405. No body required — params are in the query string.
-- Auth is handled automatically by `auth.py` (TOTP-based auto-login). Manual `--token` is a fallback.
+- Auth can be supplied by the tested Railway token endpoint helper, then by `auth.py` (TOTP-based auto-login). Manual `--token` from the user is only a last-resort fallback.
+
+### Preferred token source — Railway token endpoint
+
+For this user's future EMI updates, **do not ask the user for a bearer token first**. A private Railway token endpoint has been tested and should be used whenever a live write needs authentication or when a cached bearer has expired.
+
+The endpoint details are stored in the local private, gitignored file `.railway_token_endpoint.env` with:
+
+```bash
+TOKEN_ENDPOINT_URL=https://testbook-emi-update-utility-production.up.railway.app/token
+TOKEN_ENDPOINT_API_KEY=<private API key already configured locally>
+```
+
+Use the local helper to fetch and cache a fresh bearer without printing it:
+
+```bash
+cd Testbook-EMI-Update-Utility
+python3 fetch_railway_token.py --cache
+```
+
+Then run the confirmed live update normally. The CLI will read the cached token from `~/.cache/testbook-emi/token.json` through `auth.cached_token()`. If the API returns HTTP 401 because the bearer expired, fetch a fresh token again with `python3 fetch_railway_token.py --cache` and retry once. **Never echo the Railway API key or bearer token in user-facing output.**
 
 ## Safety-First Execution Protocol
 
@@ -97,13 +117,13 @@ Extract the 5 required fields from the user's message. Print them back clearly:
   EMI/month:    ₹10,270
   Tenure:       13 months
 
-Does this look correct? (Reply "yes" to proceed, or correct any values)
+Does this look correct? I will run a dry run by default if these values are complete and unambiguous; correct any value before I do.
 ```
 
-**Do NOT proceed to any API call until the user confirms.**
+If the extracted values are complete and unambiguous, do **not** ask the user to separately request a dry run. Proceed directly to the dry-run step by default. If any required field is missing or ambiguous, ask for clarification before running the dry run.
 
-### Step 2: Dry-run
-After user confirms the extracted values, run the CLI with `--dry-run`:
+### Step 2: Default dry-run
+After extracting a complete, unambiguous record from the user's message, run the CLI with `--dry-run` automatically:
 
 ```bash
 cd Testbook-EMI-Update-Utility && python cli.py update \
@@ -120,7 +140,7 @@ Report the full dry-run output to the user including:
 ### Step 3: Handle math check outcomes
 
 **If all checks pass (exit code 0):**
-Ask for final confirmation to fire the real update.
+Report the dry-run result and ask for final confirmation to fire the real update. Do not fire the live update merely because the dry run passed.
 
 **If tolerance violated (exit code 3):**
 Present the issue clearly with options:
@@ -151,14 +171,23 @@ Which option? (Reply A, B, C, or "force" to proceed as-is)
 List all matches and ask the user to pick by EMI ID.
 
 **If auth failure (exit code 4):**
+First refresh the cached bearer with the Railway helper and retry once:
+
+```bash
+cd Testbook-EMI-Update-Utility
+python3 fetch_railway_token.py --cache
 ```
-🔑 Authentication failed. Auto-login could not complete.
-Possible causes: TOTP seed outdated, password changed, or account locked.
-Please check the LMS credentials or provide a manual token.
+
+If the retry still fails, report:
+
+```text
+🔑 Authentication failed. The Railway token endpoint and CLI retry could not produce an accepted bearer.
+Possible causes: token-service outage, Railway API key rotation, LMS auth contract change, account lock, or endpoint returning an expired token.
+Please check the token service or provide a manual token as a temporary fallback.
 ```
 
 ### Step 4: Fire the update
-Only after explicit user confirmation ("yes", "go", "confirm", "do it", "proceed"):
+Only after explicit user confirmation given **after the dry-run result has been reported** ("yes", "go", "confirm", "do it", "proceed"):
 
 ```bash
 cd Testbook-EMI-Update-Utility && python cli.py update \
@@ -193,14 +222,14 @@ Use ⚠️ next to any flagged fields. Use ✏️ next to any adjusted values.
 
 ### Critical safety rules
 - **NEVER use --force** unless the user explicitly says "force" or "override"
-- **NEVER skip the dry-run step** — every update must be previewed first
-- **NEVER fire an update without the user saying "yes"/"go"/"confirm"/"proceed"**
+- **NEVER skip the dry-run step** — every complete and unambiguous update request must be previewed automatically before any live write
+- **NEVER fire an update without the user saying "yes"/"go"/"confirm"/"proceed" after reviewing the dry-run result**
 - **NEVER guess a phone number or amount** — if unclear, ask
 - **NEVER echo the bearer token** in output
 
 ## Workflow
 
-For every record the user provides, follow these steps in order:
+For every record the user provides, follow these steps in order. When the user pastes a complete unstructured WhatsApp EMI-update message, default to running the dry run after extraction instead of waiting for the user to ask for it.
 
 ### 1. Look up the record by phone
 
@@ -235,7 +264,7 @@ Tolerances are configurable; current values are the defaults agreed with the use
 
 ### 4. Fire the update
 
-Once all checks pass (or the user has explicitly approved a corrected plan), execute via `cli.py`:
+Once the dry run has been shown to the user and the user explicitly confirms the live write, execute via `cli.py`:
 
 ```bash
 cd Testbook-EMI-Update-Utility && python cli.py update \
@@ -244,7 +273,7 @@ cd Testbook-EMI-Update-Utility && python cli.py update \
   --emi <emi> --tenure <tenure>
 ```
 
-The CLI handles auth automatically (TOTP login → token cache → retry on 401).
+Before a live write, prefer `python3 fetch_railway_token.py --cache` so the CLI has a fresh bearer from the Railway token endpoint. The helper already knows the endpoint URL; it only needs `TOKEN_ENDPOINT_API_KEY` from the gitignored local config file or environment. Then the CLI uses the standard token cache. If a write returns HTTP 401, run the helper again and retry once. The older TOTP login path remains a fallback only when the Railway token endpoint is unavailable.
 
 ### 5. Report back in the standard summary format
 
@@ -275,7 +304,7 @@ After every successful update, post the summary table described in the Safety-Fi
 - **CSV parsing**: course names contain commas. Use `csv` module in Python or a CSV-aware parser, not raw `awk -F','`. Plain string search (`grep` on the phone number) is the safest first pass.
 - **Phone format**: stored as `91XXXXXXXXXX`. Match by the 10-digit suffix; do not require the prefix.
 - **EMI deduction date**: this endpoint cannot change `firstEmi_dueOn`. If the user requests a date change, flag that a separate endpoint/process is needed.
-- **Token handling**: auto-login via TOTP handles token lifecycle. If auth.py fails (bad seed, password change, account lock), report the error clearly — do not retry in a loop.
+- **Token handling**: prefer the Railway token helper for this user. The helper stores the endpoint URL in code and requires only the private API key at runtime. If token refresh still fails, report the error clearly — do not retry in a loop.
 - **Idempotency**: the endpoint overwrites the plan. Re-firing with the same params is safe but unnecessary.
 - **Method**: must be POST. Other methods return 405.
 - **Audit log**: `audit.jsonl` is written per-run but ephemeral in cloud containers. For persistent audit trail, use the local CLI.
@@ -294,11 +323,13 @@ python cli.py decode-totp --uri 'otpauth-migration://...'   # one-time setup
 
 `update_emi.py` is now a reusable library (no `__main__`). Math-check tolerances and behaviour are unchanged from the prior workflow.
 
-### Auto-login
+### Token lifecycle
 
-Credentials are read from environment variables: `LMS_EMAIL`, `LMS_PASSWORD`, `LMS_TOTP_SEED`. In the Oz cloud agent environment, these are injected as Warp-managed secrets. The TOTP seed is recovered once via Google Authenticator's "Transfer accounts → Export" flow and decoded with `cli.py decode-totp`.
+The preferred token path for this user is the Railway token endpoint helper. Run `python3 fetch_railway_token.py --cache` before any confirmed live update to cache a current bearer at `~/.cache/testbook-emi/token.json`. The helper has the Railway endpoint URL built in as a non-secret default and reads only the private API key from the local gitignored `.railway_token_endpoint.env` file or the `TOKEN_ENDPOINT_API_KEY` environment variable. The tested endpoint returned HTTP 200 and a JWT-shaped token on repeated calls.
 
-The bearer is cached at `~/.cache/testbook-emi/token.json`. When `update` or `batch` hits a 401, it auto-refreshes by re-running login and retries once.
+If a cached bearer is expired or rejected, fetch again with the Railway helper and retry the write once. Only if the Railway endpoint is unavailable should you fall back to the older TOTP auto-login path or ask for a manual token.
+
+Legacy TOTP auto-login credentials are read from environment variables: `LMS_EMAIL`, `LMS_PASSWORD`, `LMS_TOTP_SEED`. The bearer is cached at `~/.cache/testbook-emi/token.json`. The TOTP seed is recovered once via Google Authenticator's "Transfer accounts → Export" flow and decoded with `cli.py decode-totp`.
 
 ### Audit + undo
 

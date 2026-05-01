@@ -17,3 +17,6 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+
+# Local token endpoint secret config
+.railway_token_endpoint.env
