@@ -42,6 +42,21 @@ class AuthFailed(Exception):
     abort, mark a single record failed, or break a batch loop."""
 
 
+def _api_succeeded(status: int, body: str) -> bool:
+    """True only if HTTP 200 AND JSON body has `success: true`.
+
+    The Testbook admin endpoint can return HTTP 200 with `{"success": false, ...}`
+    on application-level rejections (e.g. invalid emi_id, plan locked). Treating
+    those as success would silently skip failed updates.
+    """
+    if status != 200:
+        return False
+    try:
+        return json.loads(body).get("success") is True
+    except (json.JSONDecodeError, AttributeError):
+        return False
+
+
 def _resolve_token(arg_token: str | None, allow_login: bool = True) -> str:
     """Pick the bearer: explicit arg > env var > cache > login()."""
     if arg_token:
@@ -219,14 +234,7 @@ def cmd_update(args: argparse.Namespace) -> int:
         response_body=body,
     )
 
-    if status != 200:
-        return 4
-    try:
-        if json.loads(body).get("success") is True:
-            return 0
-    except json.JSONDecodeError:
-        pass
-    return 4
+    return 0 if _api_succeeded(status, body) else 4
 
 
 # Subcommand: batch -----------------------------------------------------------
@@ -308,7 +316,13 @@ def cmd_batch(args: argparse.Namespace) -> int:
             http_status=status,
             response_body=body,
         )
-        summary.append((rec, row, "fired_ok" if status == 200 else f"http_{status}"))
+        if _api_succeeded(status, body):
+            outcome = "fired_ok"
+        elif status == 200:
+            outcome = "api_success_false"
+        else:
+            outcome = f"http_{status}"
+        summary.append((rec, row, outcome))
 
     print()
     print("── Batch summary ──")
@@ -355,7 +369,7 @@ def cmd_undo(args: argparse.Namespace) -> int:
         kind="undo",
     )
     print(f"  HTTP {status}: {body.strip()}")
-    return 0 if status == 200 else 4
+    return 0 if _api_succeeded(status, body) else 4
 
 
 # Subcommand: decode-totp -----------------------------------------------------
