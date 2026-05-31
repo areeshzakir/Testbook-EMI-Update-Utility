@@ -51,6 +51,18 @@ def require_api_key(x_api_key: str | None = Header(default=None)):
         )
 
 
+@app.get("/")
+def root():
+    return {
+        "service": "Testbook EMI Token API",
+        "endpoints": {
+            "health": "/healthz",
+            "token": "/token",
+            "docs": "/docs",
+        },
+    }
+
+
 @app.get("/healthz")
 def healthz():
     return {"ok": True}
