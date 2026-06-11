@@ -1,0 +1,14 @@
+[project]
+name = "testbook-emi-token-api"
+version = "0.1.0"
+description = "HTTP endpoint that returns a working LMS bearer token"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.110",
+    "python-dotenv>=1.0",
+    "pyotp>=2.9",
+    "requests>=2.31",
+]
+
+[tool.vercel]
+entrypoint = "token_api:app"
