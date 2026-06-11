@@ -80,16 +80,16 @@ Headers:
 ```
 
 - Method must be **POST**. PATCH/PUT/GET return 405. No body required — params are in the query string.
-- Auth can be supplied by the tested Railway token endpoint helper, then by `auth.py` (TOTP-based auto-login). Manual `--token` from the user is only a last-resort fallback.
+- Auth can be supplied by the tested hosted token endpoint helper (Vercel), then by `auth.py` (TOTP-based auto-login). Manual `--token` from the user is only a last-resort fallback.
 
-### Preferred token source — Railway token endpoint
+### Preferred token source — hosted token endpoint (Vercel)
 
-For this user's future EMI updates, **do not ask the user for a bearer token first**. A private Railway token endpoint has been tested and should be used whenever a live write needs authentication or when a cached bearer has expired.
+For this user's future EMI updates, **do not ask the user for a bearer token first**. A private token endpoint hosted on Vercel should be used whenever a live write needs authentication or when a cached bearer has expired.
 
-The endpoint details are stored in the local private, gitignored file `.railway_token_endpoint.env` with:
+The endpoint details are stored in the local private, gitignored file `.token_endpoint.env` (legacy filename `.railway_token_endpoint.env` is still read as a fallback) with:
 
 ```bash
-TOKEN_ENDPOINT_URL=https://testbook-emi-update-utility-production.up.railway.app/token
+TOKEN_ENDPOINT_URL=https://testbook-emi-update-utility-areesh-2609s-projects.vercel.app/token
 TOKEN_ENDPOINT_API_KEY=<private API key already configured locally>
 ```
 
@@ -97,10 +97,12 @@ Use the local helper to fetch and cache a fresh bearer without printing it:
 
 ```bash
 cd Testbook-EMI-Update-Utility
-python3 fetch_railway_token.py --cache
+python3 fetch_token.py --cache
 ```
 
-Then run the confirmed live update normally. The CLI will read the cached token from `~/.cache/testbook-emi/token.json` through `auth.cached_token()`. If the API returns HTTP 401 because the bearer expired, fetch a fresh token again with `python3 fetch_railway_token.py --cache` and retry once. **Never echo the Railway API key or bearer token in user-facing output.**
+(`fetch_railway_token.py` is a deprecated compat shim that forwards to `fetch_token.py`.)
+
+Then run the confirmed live update normally. The CLI will read the cached token from `~/.cache/testbook-emi/token.json` through `auth.cached_token()`. If the API returns HTTP 401 because the bearer expired, fetch a fresh token again with `python3 fetch_token.py --cache` and retry once. **Never echo the endpoint API key or bearer token in user-facing output.**
 
 ## Safety-First Execution Protocol
 
@@ -171,18 +173,18 @@ Which option? (Reply A, B, C, or "force" to proceed as-is)
 List all matches and ask the user to pick by EMI ID.
 
 **If auth failure (exit code 4):**
-First refresh the cached bearer with the Railway helper and retry once:
+First refresh the cached bearer with the token helper and retry once:
 
 ```bash
 cd Testbook-EMI-Update-Utility
-python3 fetch_railway_token.py --cache
+python3 fetch_token.py --cache
 ```
 
 If the retry still fails, report:
 
 ```text
-🔑 Authentication failed. The Railway token endpoint and CLI retry could not produce an accepted bearer.
-Possible causes: token-service outage, Railway API key rotation, LMS auth contract change, account lock, or endpoint returning an expired token.
+🔑 Authentication failed. The token endpoint and CLI retry could not produce an accepted bearer.
+Possible causes: token-service outage, endpoint API key rotation, LMS auth contract change, account lock, or endpoint returning an expired token.
 Please check the token service or provide a manual token as a temporary fallback.
 ```
 
@@ -273,7 +275,7 @@ cd Testbook-EMI-Update-Utility && python cli.py update \
   --emi <emi> --tenure <tenure>
 ```
 
-Before a live write, prefer `python3 fetch_railway_token.py --cache` so the CLI has a fresh bearer from the Railway token endpoint. The helper already knows the endpoint URL; it only needs `TOKEN_ENDPOINT_API_KEY` from the gitignored local config file or environment. Then the CLI uses the standard token cache. If a write returns HTTP 401, run the helper again and retry once. The older TOTP login path remains a fallback only when the Railway token endpoint is unavailable.
+Before a live write, prefer `python3 fetch_token.py --cache` so the CLI has a fresh bearer from the hosted token endpoint (Vercel). The helper already knows the endpoint URL; it only needs `TOKEN_ENDPOINT_API_KEY` from the gitignored local config file or environment. Then the CLI uses the standard token cache. If a write returns HTTP 401, run the helper again and retry once. The older TOTP login path remains a fallback only when the token endpoint is unavailable.
 
 ### 5. Report back in the standard summary format
 
@@ -304,7 +306,7 @@ After every successful update, post the summary table described in the Safety-Fi
 - **CSV parsing**: course names contain commas. Use `csv` module in Python or a CSV-aware parser, not raw `awk -F','`. Plain string search (`grep` on the phone number) is the safest first pass.
 - **Phone format**: stored as `91XXXXXXXXXX`. Match by the 10-digit suffix; do not require the prefix.
 - **EMI deduction date**: this endpoint cannot change `firstEmi_dueOn`. If the user requests a date change, flag that a separate endpoint/process is needed.
-- **Token handling**: prefer the Railway token helper for this user. The helper stores the endpoint URL in code and requires only the private API key at runtime. If token refresh still fails, report the error clearly — do not retry in a loop.
+- **Token handling**: prefer the hosted token helper (`fetch_token.py`) for this user. The helper stores the endpoint URL in code and requires only the private API key at runtime. If token refresh still fails, report the error clearly — do not retry in a loop.
 - **Idempotency**: the endpoint overwrites the plan. Re-firing with the same params is safe but unnecessary.
 - **Method**: must be POST. Other methods return 405.
 - **Audit log**: `audit.jsonl` is written per-run but ephemeral in cloud containers. For persistent audit trail, use the local CLI.
@@ -325,9 +327,9 @@ python cli.py decode-totp --uri 'otpauth-migration://...'   # one-time setup
 
 ### Token lifecycle
 
-The preferred token path for this user is the Railway token endpoint helper. Run `python3 fetch_railway_token.py --cache` before any confirmed live update to cache a current bearer at `~/.cache/testbook-emi/token.json`. The helper has the Railway endpoint URL built in as a non-secret default and reads only the private API key from the local gitignored `.railway_token_endpoint.env` file or the `TOKEN_ENDPOINT_API_KEY` environment variable. The tested endpoint returned HTTP 200 and a JWT-shaped token on repeated calls.
+The preferred token path for this user is the hosted token endpoint helper (Vercel). Run `python3 fetch_token.py --cache` before any confirmed live update to cache a current bearer at `~/.cache/testbook-emi/token.json`. The helper has the endpoint URL built in as a non-secret default and reads only the private API key from the local gitignored `.token_endpoint.env` file (legacy `.railway_token_endpoint.env` also read) or the `TOKEN_ENDPOINT_API_KEY` environment variable.
 
-If a cached bearer is expired or rejected, fetch again with the Railway helper and retry the write once. Only if the Railway endpoint is unavailable should you fall back to the older TOTP auto-login path or ask for a manual token.
+If a cached bearer is expired or rejected, fetch again with the helper and retry the write once. Only if the token endpoint is unavailable should you fall back to the older TOTP auto-login path or ask for a manual token.
 
 Legacy TOTP auto-login credentials are read from environment variables: `LMS_EMAIL`, `LMS_PASSWORD`, `LMS_TOTP_SEED`. The bearer is cached at `~/.cache/testbook-emi/token.json`. The TOTP seed is recovered once via Google Authenticator's "Transfer accounts → Export" flow and decoded with `cli.py decode-totp`.
 

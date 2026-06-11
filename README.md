@@ -123,9 +123,12 @@ OpenAPI docs at `http://127.0.0.1:8765/docs`.
 | 500 | `TOKEN_API_KEY` not set on server, or `LoginNotConfigured` (missing `LMS_*` env keys / runtime deps). |
 | 502 | `LoginFailed` (LMS network error, bad creds, contract change). |
 
-### Deploy on Railway
+### Deploy on Vercel
 
-The repo ships with `Procfile` + `railway.json` so a fresh Railway service runs out of the box.
+Vercel serves the FastAPI app as a serverless function. `pyproject.toml` already
+declares the entrypoint (`[tool.vercel] entrypoint = "token_api:app"`) and
+dependencies, and `vercel.json` pins the function to `bom1` (Mumbai, near the
+LMS API). No other config is needed.
 
 1. Generate a strong API key:
 
@@ -133,8 +136,8 @@ The repo ships with `Procfile` + `railway.json` so a fresh Railway service runs 
    python -c "import secrets; print(secrets.token_urlsafe(32))"
    ```
 
-2. Railway dashboard → **New Project** → **Deploy from GitHub repo** → pick this repo + branch.
-3. Add **four** environment variables in the service's **Variables** tab:
+2. Vercel dashboard → **Add New Project** → import this GitHub repo. Production branch: `main`.
+3. Add **five** environment variables (Settings → Environment Variables, mark the secrets Sensitive):
 
    | Variable | Value |
    |---|---|
@@ -142,18 +145,22 @@ The repo ships with `Procfile` + `railway.json` so a fresh Railway service runs 
    | `LMS_PASSWORD` | LMS admin password |
    | `LMS_TOTP_SEED` | base32 TOTP seed (from `decode_totp.py`) |
    | `TOKEN_API_KEY` | the random string from step 1 |
+   | `EMI_TOKEN_CACHE` | `/tmp/testbook-emi-token.json` — required: only `/tmp` is writable on Vercel |
 
-4. Railway picks up `railway.json` automatically: builds via Nixpacks, runs `uvicorn token_api:app --host 0.0.0.0 --port $PORT`, healthchecks `/healthz`.
-5. Service URL appears in the dashboard (e.g. `https://<svc>.up.railway.app`). Test:
+4. Deploy (push to `main` or `vercel deploy --prod`). Test:
 
    ```bash
-   curl https://<svc>.up.railway.app/healthz
-   curl -H "X-API-Key: $TOKEN_API_KEY" https://<svc>.up.railway.app/token
+   curl https://<project>.vercel.app/healthz
+   curl -H "X-API-Key: $TOKEN_API_KEY" https://<project>.vercel.app/token
    ```
 
-Optional: attach a Railway **Volume** mounted at `/data` and add env var `EMI_TOKEN_CACHE=/data/token.json` so the bearer cache survives redeploys. Without it, each redeploy means the next request triggers a fresh LMS login (still works, just slower).
+Serverless notes: each cold start begins with an empty `/tmp`, so the first
+`/token` call on a new instance performs a fresh LMS login (a few seconds);
+warm instances reuse the cached bearer. Ensure Deployment Protection leaves the
+production domain public — callers authenticate with `X-API-Key`, not Vercel SSO
+(previews stay SSO-protected by default, which is fine).
 
-Security: `LMS_TOTP_SEED` in Railway env vars = your LMS account is fully accessible to anyone who can read those vars. Treat the Railway project like production credentials. Rotate `TOKEN_API_KEY` if you suspect leakage.
+Security: `LMS_TOTP_SEED` in Vercel env vars = your LMS account is fully accessible to anyone who can read those vars. Treat the Vercel project like production credentials. Rotate `TOKEN_API_KEY` if you suspect leakage.
 
 ## Files
 
@@ -163,6 +170,8 @@ Security: `LMS_TOTP_SEED` in Railway env vars = your LMS account is fully access
 | `update_emi.py` | Reusable lib: CSV fetch, phone lookup, math checks, `fire_update`, `TokenExpired`. |
 | `auth.py` | Token cache + `login()` (login body pending endpoint capture). |
 | `token_api.py` | FastAPI server exposing `GET /token` for HTTP callers. |
+| `fetch_token.py` | Fetch a bearer from the hosted token endpoint (Vercel); `--cache` writes the auth.py cache. |
+| `fetch_railway_token.py` | Deprecated compat shim → `fetch_token.py`. |
 | `batch.py` | Multi-block stdin parser. |
 | `audit.py` | JSONL append + `last_for_emi_id` + `undo` helper. |
 | `decode_totp.py` | Authenticator export → base32 seed. |

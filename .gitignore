@@ -19,4 +19,5 @@ venv/
 .vscode/
 
 # Local token endpoint secret config
+.token_endpoint.env
 .railway_token_endpoint.env

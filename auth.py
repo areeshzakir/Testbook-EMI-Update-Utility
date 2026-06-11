@@ -73,7 +73,6 @@ def read_cache() -> dict | None:
 
 
 def write_cache(token: str, expires_at: datetime | None = None) -> dict:
-    CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
     if expires_at is None:
         expires_at = _now() + DEFAULT_TTL
     entry = {
@@ -81,8 +80,11 @@ def write_cache(token: str, expires_at: datetime | None = None) -> dict:
         "fetched_at": _now().isoformat(timespec="seconds"),
         "expires_at": expires_at.isoformat(timespec="seconds"),
     }
-    CACHE_PATH.write_text(json.dumps(entry, indent=2), encoding="utf-8")
+    # On serverless hosts the filesystem may be read-only (only /tmp writable);
+    # a failed cache write must not lose an already-minted token.
     try:
+        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CACHE_PATH.write_text(json.dumps(entry, indent=2), encoding="utf-8")
         os.chmod(CACHE_PATH, 0o600)
     except OSError:
         pass
