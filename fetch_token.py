@@ -2,9 +2,10 @@
 """Fetch a Testbook LMS bearer token from the hosted token endpoint (Vercel).
 
 The endpoint URL is not treated as secret and is kept as a default in this
-helper. The API key is secret and must come from the local
-`.token_endpoint.env` file (legacy `.railway_token_endpoint.env` is still
-read as a fallback), or the `TOKEN_ENDPOINT_API_KEY` environment variable.
+helper. The API key is secret and must come from the `TOKEN_ENDPOINT_API_KEY`
+environment variable or the local `.token_endpoint.env` file (legacy
+`.railway_token_endpoint.env` is still read as a fallback). A non-empty
+environment variable takes precedence over file values.
 
 This helper intentionally never logs the API key. By default it prints the
 bearer token so it can be used in shell command substitution. Use `--cache` to
@@ -48,8 +49,15 @@ def load_private_config(path: Path = CONFIG_PATH) -> dict[str, str]:
             key, value = line.split("=", 1)
             values[key.strip()] = value.strip()
 
-    values.setdefault("TOKEN_ENDPOINT_URL", os.environ.get("TOKEN_ENDPOINT_URL", DEFAULT_TOKEN_ENDPOINT_URL))
-    values.setdefault("TOKEN_ENDPOINT_API_KEY", os.environ.get("TOKEN_ENDPOINT_API_KEY", ""))
+    # Explicit env vars beat file values: a rotated key delivered via the
+    # environment must not be shadowed by a stale config file on disk.
+    for env_key in ("TOKEN_ENDPOINT_URL", "TOKEN_ENDPOINT_API_KEY"):
+        env_value = os.environ.get(env_key)
+        if env_value:
+            values[env_key] = env_value
+
+    values.setdefault("TOKEN_ENDPOINT_URL", DEFAULT_TOKEN_ENDPOINT_URL)
+    values.setdefault("TOKEN_ENDPOINT_API_KEY", "")
 
     if not values.get("TOKEN_ENDPOINT_API_KEY"):
         raise RuntimeError(
