@@ -5,7 +5,11 @@ The endpoint URL is not treated as secret and is kept as a default in this
 helper. The API key is secret and must come from the `TOKEN_ENDPOINT_API_KEY`
 environment variable or the local `.token_endpoint.env` file (legacy
 `.railway_token_endpoint.env` is still read as a fallback). A non-empty
-environment variable takes precedence over file values.
+`TOKEN_ENDPOINT_API_KEY` environment variable takes precedence over the file,
+so a rotated key can be delivered without editing the file. The endpoint URL
+is NOT env-overridable when pinned in the file — the API key is sent to it, so
+the file stays authoritative to avoid redirecting the key to another host. The
+URL must be https://.
 
 This helper intentionally never logs the API key. By default it prints the
 bearer token so it can be used in shell command substitution. Use `--cache` to
@@ -49,15 +53,29 @@ def load_private_config(path: Path = CONFIG_PATH) -> dict[str, str]:
             key, value = line.split("=", 1)
             values[key.strip()] = value.strip()
 
-    # Explicit env vars beat file values: a rotated key delivered via the
-    # environment must not be shadowed by a stale config file on disk.
-    for env_key in ("TOKEN_ENDPOINT_URL", "TOKEN_ENDPOINT_API_KEY"):
-        env_value = os.environ.get(env_key)
-        if env_value:
-            values[env_key] = env_value
+    # A non-empty TOKEN_ENDPOINT_API_KEY in the environment overrides a stale
+    # key on disk: this is how a rotated key is delivered (e.g. via a secrets
+    # manager) without editing the config file. Strip first so a whitespace-only
+    # value can't shadow a real file key. The URL is deliberately NOT
+    # env-overridable when pinned in the file — the API key is sent to it as an
+    # X-API-Key header, so letting the ambient environment redirect the request
+    # would turn a poisoned env var into a key-exfiltration vector. The file
+    # (mode 0600) stays authoritative for the endpoint; env only fills the URL
+    # when the file omits it (falling back to the built-in default).
+    env_api_key = os.environ.get("TOKEN_ENDPOINT_API_KEY", "").strip()
+    if env_api_key:
+        values["TOKEN_ENDPOINT_API_KEY"] = env_api_key
 
-    values.setdefault("TOKEN_ENDPOINT_URL", DEFAULT_TOKEN_ENDPOINT_URL)
+    values.setdefault("TOKEN_ENDPOINT_URL", os.environ.get("TOKEN_ENDPOINT_URL", DEFAULT_TOKEN_ENDPOINT_URL))
     values.setdefault("TOKEN_ENDPOINT_API_KEY", "")
+
+    url = values.get("TOKEN_ENDPOINT_URL", "").strip()
+    values["TOKEN_ENDPOINT_URL"] = url
+    if not url.startswith("https://"):
+        raise RuntimeError(
+            f"refusing to send the API key over a non-HTTPS endpoint: {url!r}. "
+            "TOKEN_ENDPOINT_URL must start with https://."
+        )
 
     if not values.get("TOKEN_ENDPOINT_API_KEY"):
         raise RuntimeError(
@@ -112,6 +130,10 @@ def fetch_token() -> str:
         cfg["TOKEN_ENDPOINT_URL"],
         headers={"X-API-Key": cfg["TOKEN_ENDPOINT_API_KEY"]},
         timeout=30,
+        # requests does not strip custom headers across a cross-host redirect,
+        # so a 30x could forward the X-API-Key to another host. The token
+        # endpoint never redirects; treat any 3xx as an error instead.
+        allow_redirects=False,
     )
     if response.status_code != 200:
         raise RuntimeError(f"token endpoint HTTP {response.status_code}: {response.text[:200]}")
